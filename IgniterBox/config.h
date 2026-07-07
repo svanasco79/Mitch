@@ -3,30 +3,30 @@
 #include <Arduino.h>
 #include "protocol.h"
 
-// ---- Pin assignments — update to match actual wiring ----
-#define PIN_ESTOP             2   // active-low, wired directly into this box too (see README safety note)
-#define PIN_LOCAL_TEST_BUTTON 3   // active-low, INPUT_PULLUP — runs continuity test on this box alone
-#define PIN_LED_ALL_PASS      4
-#define PIN_LED_FAULT         5
-#define PIN_LINK_RX           10  // SoftwareSerial link to the detonator box
-#define PIN_LINK_TX           11
+// ---- Pin assignments (Arduino Mega 2560, from the hardware reference) ----
+#define PIN_RELAY_FIRE   6   // pulsed alongside whichever numbered relay fires
+#define PIN_RELAY_CONT   7   // engages the continuity-sense measurement circuit
+#define PIN_SENSE        A1  // analog continuity reading
+#define PIN_READY_SWITCH 22  // authoritative arm/disarm input for this board's firing logic
+#define PIN_RS485_EN     4   // direction control: HIGH = transmit, LOW = receive
+// RS485 data uses the Mega's hardware Serial1 (TX1=18, RX1=19) — no pin
+// #defines needed for those, just Serial1.begin(...).
+// LED_BUILTIN (pin 13) lights while a continuity sample currently reads "continuous".
 
-#define BUTTON_DEBOUNCE_MS 50
+#define USB_DEBUG_BAUD 115200
 
-// Most relay modules (e.g. Songle-style boards) are active-low.
-#define RELAY_ACTIVE_LOW true
-#define RELAY_ON_LEVEL  (RELAY_ACTIVE_LOW ? LOW  : HIGH)
-#define RELAY_OFF_LEVEL (RELAY_ACTIVE_LOW ? HIGH : LOW)
+// Confirmed via multimeter: these are solid-state relays (SSRs), driven HIGH to energize.
+#define RELAY_ACTIVE HIGH
 
-// How long a relay stays energized to fire an igniter.
-#define FIRE_PULSE_MS 1000
-
-// Placeholder pin maps — adjust to match actual wiring and IGNITER_CHANNEL_COUNT.
-static const uint8_t RELAY_PINS[IGNITER_CHANNEL_COUNT] = {
-  22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37
+// 18 physical relays, numbered 3-20 (RELAY_COUNT / RELAY_NUMBER_BASE come from
+// protocol.h since the Detonator needs those two facts as well).
+static const uint8_t RELAY_PINS[RELAY_COUNT] = {
+  26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43
 };
-// External sense circuitry is expected to apply a safe, non-firing test
-// current and present a simple HIGH = continuous / LOW = open reading here.
-static const uint8_t CONTINUITY_SENSE_PINS[IGNITER_CHANNEL_COUNT] = {
-  38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53
-};
+
+#define SENSE_THRESHOLD 512    // analogRead() cutoff (0-1023) for "continuity present"
+#define CONT_FRACTION 0.80f    // fraction of samples during the test window that must show
+                               // continuity for a relay to count as PASS
+#define TEST_MS 3000UL         // duration of the continuity sampling window per relay, ms
+#define SETTLE_MS 150UL        // settle time after energizing, before sampling starts, ms
+#define RELAY_PULSE_MS 2000UL  // how long a fired relay stays energized, ms

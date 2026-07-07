@@ -1,19 +1,23 @@
+// This protocol's frames are small (max ~20 bytes), well under SoftwareSerial's
+// default 64-byte RX buffer — no need for the old system's _SS_MAX_RX_BUFF
+// override, which existed only to fit its large CSV-style test replies.
 #include <Arduino.h>
 #include <SoftwareSerial.h>
-#include <LiquidCrystal.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <Adafruit_NeoPixel.h>
 #include "config.h"
 #include "protocol.h"
+#include "show_cues.h"
 
-SoftwareSerial linkSerial(PIN_LINK_RX, PIN_LINK_TX);
-LiquidCrystal lcd(LCD_RS, LCD_EN, LCD_D4, LCD_D5, LCD_D6, LCD_D7);
+// The Detonator Box is a thin client: it forwards raw button/gesture events
+// to the Ignitor Box and renders whatever status the Ignitor last reported.
+// It never decides show logic itself.
 
-enum SystemState {
-  STATE_ESTOPPED,
-  STATE_NOT_TESTED,
-  STATE_TEST_FAILED,
-  STATE_RUNNING,
-  STATE_SHOW_COMPLETE,
-};
+SoftwareSerial linkSerial(PIN_RS485_RX, PIN_RS485_TX);
+Adafruit_SSD1306 oled(OLED_WIDTH, OLED_HEIGHT, &Wire, OLED_RESET_PIN);
+Adafruit_NeoPixel strip(NEOPIXEL_COUNT, PIN_NEOPIXEL, NEO_GRB + NEO_KHZ800);
 
 struct DebouncedButton {
   uint8_t pin;
@@ -29,7 +33,6 @@ struct DebouncedButton {
     lastChangeMs = millis();
   }
 
-  // Active-low button: returns the debounced "pressed" state.
   bool update() {
     bool reading = digitalRead(pin);
     if (reading != lastReading) {
@@ -43,196 +46,196 @@ struct DebouncedButton {
   }
 };
 
-// The e-stop is read directly off the pin (see estopISR) rather than
-// debounced: a spurious extra "pressed" edge just re-asserts a stop that's
-// already safe, while debounce delay on a real stop would not be.
-volatile bool estopFlag = false;
+DebouncedButton skipButton, testButton, startButton;
 
-DebouncedButton testButton;
-DebouncedButton skipButton;
+StatusPayload lastStatus = { IGN_NOT_TESTED, 0, 0, 0xFF, 0, 0xFF, 0xFF };
+bool haveStatus = false;
+unsigned long lastStatusReceivedMs = 0;
 
-SystemState state = STATE_NOT_TESTED;
-uint8_t currentCue = 0;
-unsigned long cueStartMs = 0;
-uint16_t lastShownSecond = 0xFFFF;
-
-void estopISR() {
-  estopFlag = (digitalRead(PIN_ESTOP) == LOW);
+bool isLinkStale() {
+  return !haveStatus || (millis() - lastStatusReceivedMs > LINK_STATUS_TIMEOUT_MS);
 }
 
-void displayMessage(const char *line1, const char *line2 = "") {
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print(line1);
-  lcd.setCursor(0, 1);
-  lcd.print(line2);
+void drawLine(int16_t y, const char *text) {
+  oled.setCursor(0, y);
+  oled.print(text);
 }
 
-void displayShowStatus(uint8_t cueIndex, unsigned long elapsedMs) {
-  const FireCue &cue = SHOW_CUES[cueIndex];
-  uint16_t secondsLeft = (cue.durationMs > elapsedMs) ? (cue.durationMs - elapsedMs) / 1000 : 0;
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print(cue.name);
-  lcd.setCursor(0, 1);
-  lcd.print(secondsLeft);
-  lcd.print("s ");
-  if (cueIndex + 1 < SHOW_CUE_COUNT) {
-    lcd.print("Nxt:");
-    lcd.print(SHOW_CUES[cueIndex + 1].name);
+// The ready-switch reading here is read fresh by the caller and takes
+// priority over anything the Ignitor last reported, since that report can
+// lag behind an RS485 round trip — see the hardware reference's note that
+// this board's own switch reading is for "immediate local feedback only".
+void updateDisplay(bool locallyArmed) {
+  oled.clearDisplay();
+  oled.setTextSize(1);
+  oled.setTextColor(SSD1306_WHITE);
+
+  if (!locallyArmed) {
+    drawLine(0, "** NOT READY **");
+    drawLine(16, "Ready switch is off");
+  } else if (isLinkStale()) {
+    drawLine(0, "NO IGNITOR LINK");
+    drawLine(16, "Check RS485 wiring");
   } else {
-    lcd.print("Last cue");
-  }
-}
+    switch (lastStatus.state) {
+      case IGN_ESTOPPED:
+        drawLine(0, "IGNITOR E-STOPPED");
+        break;
 
-// Runs the remote continuity test on the igniter box. Updates the display
-// with the reason on failure (no link, or the first open channel found).
-bool runContinuityTest() {
-  linkSend(linkSerial, CMD_TEST_REQUEST, nullptr, 0);
-  uint8_t cmd, len, payload[LINK_MAX_PAYLOAD] = {0};
-  if (!linkReceive(linkSerial, LINK_RESPONSE_TIMEOUT_MS, &cmd, payload, &len) || cmd != CMD_TEST_RESULT) {
-    displayMessage("TEST FAILED", "No igniter link");
-    return false;
-  }
-  for (uint8_t i = 0; i < IGNITER_CHANNEL_COUNT; i++) {
-    if (!(payload[i / 8] & (1 << (i % 8)))) {
-      char line2[17];
-      snprintf(line2, sizeof(line2), "Channel %d open", i);
-      displayMessage("TEST FAILED", line2);
-      return false;
+      case IGN_NOT_TESTED:
+        drawLine(0, "Ready to test");
+        drawLine(16, "Press TEST");
+        break;
+
+      case IGN_TESTING: {
+        drawLine(0, "Testing...");
+        char line[24];
+        snprintf(line, sizeof(line), "Relay %d of %d",
+                 lastStatus.testProgressRelayIndex + 1, RELAY_COUNT);
+        drawLine(16, line);
+        break;
+      }
+
+      case IGN_TEST_FAILED: {
+        drawLine(0, "TEST FAILED");
+        char line[24];
+        snprintf(line, sizeof(line), "Relay %d open", lastStatus.firstFailedRelayNumber);
+        drawLine(16, line);
+        break;
+      }
+
+      case IGN_READY:
+        drawLine(0, lastStatus.bypassed ? "BYPASS MODE" : "TEST PASSED");
+        drawLine(16, "Press START");
+        break;
+
+      case IGN_RUNNING: {
+        uint8_t cue = lastStatus.cueIndex;
+        if (cue < SHOW_CUE_COUNT) {
+          drawLine(0, SHOW_CUES[cue].name);
+          char line[24];
+          snprintf(line, sizeof(line), "%us left", lastStatus.secondsLeft);
+          drawLine(16, line);
+          if (cue + 1 < SHOW_CUE_COUNT) {
+            char next[32];
+            snprintf(next, sizeof(next), "Next: %s", SHOW_CUES[cue + 1].name);
+            drawLine(32, next);
+          } else {
+            drawLine(32, "Last cue");
+          }
+        }
+        break;
+      }
+
+      case IGN_SHOW_COMPLETE:
+        drawLine(0, "SHOW COMPLETE");
+        drawLine(16, "Press TEST to reset");
+        break;
+
+      default:
+        break;
     }
   }
-  return true;
+
+  oled.display();
 }
 
-void sendEstopToIgniter() {
-  linkSend(linkSerial, CMD_ESTOP, nullptr, 0);
-}
-
-void fireChannel(uint8_t channel) {
-  uint8_t payload[1] = { channel };
-  linkSend(linkSerial, CMD_FIRE, payload, 1);
-}
-
-void startShow(bool bypassed) {
-  currentCue = 0;
-  cueStartMs = millis();
-  lastShownSecond = 0xFFFF;
-  fireChannel(SHOW_CUES[0].channel);
-  state = STATE_RUNNING;
-  if (bypassed) {
-    displayMessage("BYPASS MODE", SHOW_CUES[0].name);
-  } else {
-    displayShowStatus(0, 0);
+// Decorative countdown "fuse": lit fraction of the strip mirrors the time
+// remaining in the current cue. Throttled — see NEOPIXEL_UPDATE_INTERVAL_MS.
+void updateNeoPixel(bool locallyArmed) {
+  uint16_t litCount = 0;
+  if (locallyArmed && !isLinkStale() && lastStatus.state == IGN_RUNNING &&
+      lastStatus.cueIndex < SHOW_CUE_COUNT) {
+    uint32_t totalSeconds = SHOW_CUES[lastStatus.cueIndex].burnMs / 1000;
+    if (totalSeconds > 0) {
+      litCount = (uint32_t)NEOPIXEL_COUNT * lastStatus.secondsLeft / totalSeconds;
+    }
   }
-}
 
-void advanceCue() {
-  currentCue++;
-  if (currentCue >= SHOW_CUE_COUNT) {
-    state = STATE_SHOW_COMPLETE;
-    displayMessage("SHOW COMPLETE", "Press TEST to reset");
-    return;
+  for (uint16_t i = 0; i < NEOPIXEL_COUNT; i++) {
+    strip.setPixelColor(i, i < litCount ? strip.Color(255, 60, 0) : 0);
   }
-  cueStartMs = millis();
-  lastShownSecond = 0xFFFF;
-  fireChannel(SHOW_CUES[currentCue].channel);
-  displayShowStatus(currentCue, 0);
+  strip.show();
 }
 
 void setup() {
-  Serial.begin(9600);
+  Serial.begin(USB_DEBUG_BAUD);
+  pinMode(PIN_RS485_EN, OUTPUT);
+  digitalWrite(PIN_RS485_EN, LOW); // idle = receive
   linkSerial.begin(LINK_BAUD_RATE);
-  pinMode(PIN_ESTOP, INPUT_PULLUP);
-  testButton.begin(PIN_TEST_BUTTON);
+
   skipButton.begin(PIN_SKIP_BUTTON);
-  lcd.begin(LCD_COLS, LCD_ROWS);
+  testButton.begin(PIN_TEST_BUTTON);
+  startButton.begin(PIN_START_BUTTON);
+  pinMode(PIN_READY_SWITCH, INPUT);
 
-  estopFlag = (digitalRead(PIN_ESTOP) == LOW);
-  attachInterrupt(digitalPinToInterrupt(PIN_ESTOP), estopISR, CHANGE);
+  Wire.begin();
+  Wire.setClock(OLED_I2C_CLOCK_HZ);
+  oled.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDRESS);
+  oled.clearDisplay();
+  oled.display();
 
-  if (estopFlag) {
-    state = STATE_ESTOPPED;
-    displayMessage("E-STOP ACTIVE", "Release to reset");
-  } else {
-    state = STATE_NOT_TESTED;
-    displayMessage("Ready to test", "Press TEST");
-  }
+  strip.begin();
+  strip.clear();
+  strip.show();
 }
 
 void loop() {
-  bool testHeld = testButton.update();
   bool skipHeld = skipButton.update();
-  static bool testWasHeld = false, skipWasHeld = false;
-  static unsigned long testPressedAtMs = 0, skipPressedAtMs = 0;
-  static bool testConsumed = false, skipConsumed = false;
+  bool testHeld = testButton.update();
+  bool startHeld = startButton.update();
+  static bool skipWasHeld = false, testWasHeld = false, startWasHeld = false;
+  static unsigned long skipPressedAtMs = 0, testPressedAtMs = 0;
+  static bool bypassConsumed = false;
 
-  bool testEdge = testHeld && !testWasHeld;
   bool skipEdge = skipHeld && !skipWasHeld;
-  if (testEdge) testPressedAtMs = millis();
+  bool testEdge = testHeld && !testWasHeld;
+  bool startEdge = startHeld && !startWasHeld;
   if (skipEdge) skipPressedAtMs = millis();
-  testWasHeld = testHeld;
+  if (testEdge) testPressedAtMs = millis();
   skipWasHeld = skipHeld;
+  testWasHeld = testHeld;
+  startWasHeld = startHeld;
 
-  unsigned long pressGapMs = (testPressedAtMs > skipPressedAtMs)
-      ? (testPressedAtMs - skipPressedAtMs)
-      : (skipPressedAtMs - testPressedAtMs);
-  bool bypassCombo = testHeld && skipHeld && pressGapMs <= BYPASS_WINDOW_MS;
+  unsigned long pressGapMs = (skipPressedAtMs > testPressedAtMs)
+      ? (skipPressedAtMs - testPressedAtMs)
+      : (testPressedAtMs - skipPressedAtMs);
+  bool bypassCombo = skipHeld && testHeld && pressGapMs <= BYPASS_WINDOW_MS;
 
-  // The emergency stop overrides everything else, in every state, and must
-  // be HIGH (released) before the program is allowed to start.
-  if (estopFlag) {
-    if (state != STATE_ESTOPPED) {
-      sendEstopToIgniter();
-      state = STATE_ESTOPPED;
-      displayMessage("E-STOP ACTIVE", "Release to reset");
+  if (bypassCombo && !bypassConsumed) {
+    bypassConsumed = true;
+    linkSend(linkSerial, PIN_RS485_EN, CMD_BTN_BYPASS_TEST, nullptr, 0);
+  } else if (testEdge && !skipHeld) {
+    linkSend(linkSerial, PIN_RS485_EN, CMD_BTN_TEST, nullptr, 0);
+  } else if (skipEdge && !testHeld) {
+    linkSend(linkSerial, PIN_RS485_EN, CMD_BTN_SKIP, nullptr, 0);
+  }
+  if (!skipHeld && !testHeld) bypassConsumed = false;
+
+  if (startEdge) {
+    linkSend(linkSerial, PIN_RS485_EN, CMD_BTN_START, nullptr, 0);
+  }
+
+  if (linkSerial.available()) {
+    uint8_t cmd, len, payload[LINK_MAX_PAYLOAD];
+    if (linkReceive(linkSerial, 30, &cmd, payload, &len) && cmd == CMD_STATUS) {
+      decodeStatusPayload(payload, lastStatus);
+      haveStatus = true;
+      lastStatusReceivedMs = millis();
     }
-    return;
-  }
-  if (state == STATE_ESTOPPED) {
-    // A safety stop invalidates any prior continuity test; require a fresh
-    // test (or bypass) before the program can run again.
-    state = STATE_NOT_TESTED;
-    displayMessage("Ready to test", "Press TEST");
   }
 
-  switch (state) {
-    case STATE_NOT_TESTED:
-    case STATE_TEST_FAILED:
-    case STATE_SHOW_COMPLETE:
-      if (bypassCombo && !testConsumed && !skipConsumed) {
-        testConsumed = skipConsumed = true;
-        startShow(/*bypassed=*/true);
-      } else if (testEdge && !skipHeld) {
-        testConsumed = true;
-        displayMessage("Testing...", "");
-        if (runContinuityTest()) {
-          startShow(/*bypassed=*/false);
-        } else {
-          state = STATE_TEST_FAILED;
-        }
-      }
-      break;
+  bool locallyArmed = digitalRead(PIN_READY_SWITCH) == HIGH;
 
-    case STATE_RUNNING: {
-      unsigned long elapsed = millis() - cueStartMs;
-      bool skipRequested = skipEdge && !testHeld;
-      if (skipRequested || elapsed >= SHOW_CUES[currentCue].durationMs) {
-        advanceCue();
-      } else {
-        uint16_t secondsLeft = (SHOW_CUES[currentCue].durationMs - elapsed) / 1000;
-        if (secondsLeft != lastShownSecond) {
-          lastShownSecond = secondsLeft;
-          displayShowStatus(currentCue, elapsed);
-        }
-      }
-      break;
-    }
-
-    default:
-      break;
+  static unsigned long lastOledUpdateMs = 0;
+  if (millis() - lastOledUpdateMs >= OLED_UPDATE_INTERVAL_MS) {
+    lastOledUpdateMs = millis();
+    updateDisplay(locallyArmed);
   }
 
-  if (!testHeld) testConsumed = false;
-  if (!skipHeld) skipConsumed = false;
+  static unsigned long lastNeoPixelUpdateMs = 0;
+  if (millis() - lastNeoPixelUpdateMs >= NEOPIXEL_UPDATE_INTERVAL_MS) {
+    lastNeoPixelUpdateMs = millis();
+    updateNeoPixel(locallyArmed);
+  }
 }

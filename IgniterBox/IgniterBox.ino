@@ -1,156 +1,271 @@
 #include <Arduino.h>
-#include <SoftwareSerial.h>
-#include <string.h>
 #include "config.h"
 #include "protocol.h"
+#include "show_cues.h"
 
-SoftwareSerial linkSerial(PIN_LINK_RX, PIN_LINK_TX);
+// The Ignitor Box is authoritative for everything safety-relevant: the ready
+// switch, continuity testing, cue timing, and firing. The Detonator Box only
+// ever sends button events here and displays whatever status we report back.
+#define linkSerial Serial1
 
-// Read directly off the pin in the ISR rather than debounced — see the
-// detonator box firmware for why an e-stop skips debouncing.
-volatile bool estopFlag = false;
+// Polled every loop iteration rather than interrupt-driven: on the Mega,
+// only pins 2, 3, and 18-21 support attachInterrupt, and the hardware
+// reference fixes this switch at pin 22. The main loop has no blocking
+// delay() calls (the continuity test and fire pulse are both non-blocking
+// state machines), so a poll is effectively as fast as an interrupt here.
+bool armedFlag = false;
 
-struct DebouncedButton {
-  uint8_t pin;
-  bool lastReading;
-  bool stableState;
-  unsigned long lastChangeMs;
+enum TestPhase : uint8_t { TEST_PHASE_IDLE, TEST_PHASE_SETTLE, TEST_PHASE_SAMPLE };
 
-  void begin(uint8_t p) {
-    pin = p;
-    pinMode(pin, INPUT_PULLUP);
-    lastReading = digitalRead(pin);
-    stableState = lastReading;
-    lastChangeMs = millis();
-  }
+IgnitorState state = IGN_NOT_TESTED;
+bool bypassed = false;
+uint8_t currentCue = 0xFF;
+unsigned long cueStartMs = 0;
 
-  bool update() {
-    bool reading = digitalRead(pin);
-    if (reading != lastReading) {
-      lastChangeMs = millis();
-      lastReading = reading;
-    }
-    if (millis() - lastChangeMs > BUTTON_DEBOUNCE_MS) {
-      stableState = reading;
-    }
-    return stableState == LOW;
-  }
-};
+TestPhase testPhase = TEST_PHASE_IDLE;
+uint8_t testRelayIndex = 0;
+unsigned long testPhaseStartMs = 0;
+uint16_t sampleCount = 0;
+uint16_t passCount = 0;
+bool anyTestFailed = false;
+uint8_t firstFailedRelayNumber = 0xFF;
 
-DebouncedButton localTestButton;
-bool testWasHeld = false;
+bool firePulseActive = false;
+unsigned long firePulseStartMs = 0;
+uint8_t firingRelayIndex = 0xFF;
+
+unsigned long lastStatusBroadcastMs = 0;
 
 void allRelaysOff() {
-  for (uint8_t ch = 0; ch < IGNITER_CHANNEL_COUNT; ch++) {
-    digitalWrite(RELAY_PINS[ch], RELAY_OFF_LEVEL);
+  for (uint8_t i = 0; i < RELAY_COUNT; i++) digitalWrite(RELAY_PINS[i], LOW);
+  digitalWrite(PIN_RELAY_FIRE, LOW);
+  digitalWrite(PIN_RELAY_CONT, LOW);
+}
+
+// Called first thing every loop iteration, before anything else touches a
+// relay. This is a software-level backstop only — per the hardware
+// reference, the switch must also gate relay power directly at the
+// hardware level, independent of firmware.
+void pollReadySwitch() {
+  bool nowArmed = (digitalRead(PIN_READY_SWITCH) == HIGH);
+  if (armedFlag && !nowArmed) {
+    allRelaysOff();
+    firePulseActive = false;
+    testPhase = TEST_PHASE_IDLE;
   }
+  armedFlag = nowArmed;
 }
 
-// Kept minimal and ISR-safe: only digitalWrite calls, no blocking or
-// communication, so the outputs go safe immediately no matter what the
-// main loop is doing (including mid fire-pulse).
-void estopISR() {
-  estopFlag = (digitalRead(PIN_ESTOP) == LOW);
-  if (estopFlag) allRelaysOff();
+void startRelayTestPhase() {
+  digitalWrite(PIN_RELAY_CONT, RELAY_ACTIVE);
+  digitalWrite(RELAY_PINS[testRelayIndex], RELAY_ACTIVE);
+  testPhaseStartMs = millis();
+  sampleCount = 0;
+  passCount = 0;
+  testPhase = TEST_PHASE_SETTLE;
 }
 
-void setStatusLeds(bool estopped, bool fault) {
-  digitalWrite(PIN_LED_ALL_PASS, (!estopped && !fault) ? HIGH : LOW);
-  digitalWrite(PIN_LED_FAULT, (!estopped && fault) ? HIGH : LOW);
+void beginContinuityTest() {
+  allRelaysOff();
+  testRelayIndex = 0;
+  anyTestFailed = false;
+  firstFailedRelayNumber = 0xFF;
+  state = IGN_TESTING;
+  startRelayTestPhase();
 }
 
-bool runLocalContinuityTest(uint8_t *bitmapOut) {
-  memset(bitmapOut, 0, CONTINUITY_BITMAP_BYTES);
-  bool allPass = true;
-  for (uint8_t ch = 0; ch < IGNITER_CHANNEL_COUNT; ch++) {
-    bool ok = digitalRead(CONTINUITY_SENSE_PINS[ch]) == HIGH;
-    if (ok) {
-      bitmapOut[ch / 8] |= (1 << (ch % 8));
+// Non-blocking: one relay at a time, SETTLE_MS then a TEST_MS sampling
+// window, so the main loop keeps handling RS485 and status broadcast
+// throughout the ~3s-per-relay / ~1 minute full-bank test.
+void updateContinuityTest() {
+  if (testPhase == TEST_PHASE_IDLE) return;
+  unsigned long elapsed = millis() - testPhaseStartMs;
+
+  if (testPhase == TEST_PHASE_SETTLE) {
+    if (elapsed >= SETTLE_MS) {
+      testPhase = TEST_PHASE_SAMPLE;
+      testPhaseStartMs = millis();
+      sampleCount = 0;
+      passCount = 0;
+    }
+    return;
+  }
+
+  // TEST_PHASE_SAMPLE
+  int reading = analogRead(PIN_SENSE);
+  sampleCount++;
+  if (reading < SENSE_THRESHOLD) passCount++;
+  digitalWrite(LED_BUILTIN, reading < SENSE_THRESHOLD ? HIGH : LOW);
+
+  if (millis() - testPhaseStartMs >= TEST_MS) {
+    bool pass = sampleCount > 0 && ((float)passCount / (float)sampleCount) >= CONT_FRACTION;
+    digitalWrite(RELAY_PINS[testRelayIndex], LOW);
+    if (!pass) {
+      anyTestFailed = true;
+      if (firstFailedRelayNumber == 0xFF) {
+        firstFailedRelayNumber = RELAY_NUMBER_BASE + testRelayIndex;
+      }
+    }
+    testRelayIndex++;
+    if (testRelayIndex >= RELAY_COUNT) {
+      digitalWrite(PIN_RELAY_CONT, LOW);
+      testPhase = TEST_PHASE_IDLE;
+      bypassed = false;
+      state = anyTestFailed ? IGN_TEST_FAILED : IGN_READY;
     } else {
-      allPass = false;
+      startRelayTestPhase();
     }
   }
-  return allPass;
 }
 
-void reportContinuityResult(const uint8_t *bitmap) {
-  linkSend(linkSerial, CMD_TEST_RESULT, bitmap, CONTINUITY_BITMAP_BYTES);
+void fireRelay(uint8_t relayIndex) {
+  digitalWrite(RELAY_PINS[relayIndex], RELAY_ACTIVE);
+  digitalWrite(PIN_RELAY_FIRE, RELAY_ACTIVE);
+  firingRelayIndex = relayIndex;
+  firePulseActive = true;
+  firePulseStartMs = millis();
 }
 
-void fireChannel(uint8_t channel) {
-  if (channel >= IGNITER_CHANNEL_COUNT || estopFlag) return;
-  digitalWrite(RELAY_PINS[channel], RELAY_ON_LEVEL);
-  delay(FIRE_PULSE_MS);
-  digitalWrite(RELAY_PINS[channel], RELAY_OFF_LEVEL);
+// Non-blocking pulse-and-auto-release: a fired relay stays energized for
+// RELAY_PULSE_MS then de-energizes on its own, without a blocking delay().
+void updateFirePulse() {
+  if (!firePulseActive) return;
+  if (millis() - firePulseStartMs >= RELAY_PULSE_MS) {
+    digitalWrite(RELAY_PINS[firingRelayIndex], LOW);
+    digitalWrite(PIN_RELAY_FIRE, LOW);
+    firePulseActive = false;
+    firingRelayIndex = 0xFF;
+  }
 }
 
-void handleLinkCommand(uint8_t cmd, const uint8_t *payload, uint8_t len) {
+void startShow() {
+  currentCue = 0;
+  cueStartMs = millis();
+  fireRelay(SHOW_CUES[0].relayNumber - RELAY_NUMBER_BASE);
+  state = IGN_RUNNING;
+}
+
+void advanceCue() {
+  currentCue++;
+  if (currentCue >= SHOW_CUE_COUNT) {
+    state = IGN_SHOW_COMPLETE;
+    currentCue = 0xFF;
+    return;
+  }
+  cueStartMs = millis();
+  fireRelay(SHOW_CUES[currentCue].relayNumber - RELAY_NUMBER_BASE);
+}
+
+void handleButtonEvent(uint8_t cmd) {
+  if (!armedFlag) return; // the ready switch gates every operator action, not just firing
+
   switch (cmd) {
-    case CMD_TEST_REQUEST: {
-      uint8_t bitmap[CONTINUITY_BITMAP_BYTES];
-      bool allPass = runLocalContinuityTest(bitmap);
-      setStatusLeds(false, !allPass);
-      linkSend(linkSerial, CMD_TEST_RESULT, bitmap, CONTINUITY_BITMAP_BYTES);
+    case CMD_BTN_TEST:
+      if (state == IGN_NOT_TESTED || state == IGN_TEST_FAILED || state == IGN_SHOW_COMPLETE) {
+        beginContinuityTest();
+      }
       break;
-    }
-    case CMD_FIRE: {
-      if (len < 1) break;
-      uint8_t channel = payload[0];
-      fireChannel(channel);
-      linkSend(linkSerial, CMD_FIRE_ACK, &channel, 1);
+
+    case CMD_BTN_BYPASS_TEST:
+      if (state == IGN_NOT_TESTED || state == IGN_TEST_FAILED || state == IGN_SHOW_COMPLETE) {
+        bypassed = true;
+        state = IGN_READY;
+      }
       break;
-    }
-    case CMD_ESTOP:
-      allRelaysOff();
-      linkSend(linkSerial, CMD_ESTOP_ACK, nullptr, 0);
+
+    case CMD_BTN_START:
+      if (state == IGN_READY) {
+        startShow();
+      }
       break;
+
+    case CMD_BTN_SKIP:
+      if (state == IGN_RUNNING) {
+        advanceCue();
+      }
+      break;
+
     default:
       break;
   }
 }
 
-void setup() {
-  Serial.begin(9600);
-  linkSerial.begin(LINK_BAUD_RATE);
-
-  for (uint8_t ch = 0; ch < IGNITER_CHANNEL_COUNT; ch++) {
-    pinMode(RELAY_PINS[ch], OUTPUT);
-    digitalWrite(RELAY_PINS[ch], RELAY_OFF_LEVEL);
-    pinMode(CONTINUITY_SENSE_PINS[ch], INPUT);
+void broadcastStatus() {
+  StatusPayload status;
+  status.state = state;
+  status.armed = armedFlag ? 1 : 0;
+  status.bypassed = bypassed ? 1 : 0;
+  status.cueIndex = currentCue;
+  if (state == IGN_RUNNING) {
+    unsigned long elapsed = millis() - cueStartMs;
+    unsigned long durationMs = SHOW_CUES[currentCue].burnMs;
+    status.secondsLeft = (durationMs > elapsed) ? (uint16_t)((durationMs - elapsed) / 1000) : 0;
+  } else {
+    status.secondsLeft = 0;
   }
-  pinMode(PIN_LED_ALL_PASS, OUTPUT);
-  pinMode(PIN_LED_FAULT, OUTPUT);
-  pinMode(PIN_ESTOP, INPUT_PULLUP);
-  localTestButton.begin(PIN_LOCAL_TEST_BUTTON);
+  status.testProgressRelayIndex = (testPhase != TEST_PHASE_IDLE) ? testRelayIndex : 0xFF;
+  status.firstFailedRelayNumber = firstFailedRelayNumber;
 
-  estopFlag = (digitalRead(PIN_ESTOP) == LOW);
-  attachInterrupt(digitalPinToInterrupt(PIN_ESTOP), estopISR, CHANGE);
-  setStatusLeds(estopFlag, false);
+  uint8_t payload[8];
+  encodeStatusPayload(status, payload);
+  linkSend(linkSerial, PIN_RS485_EN, CMD_STATUS, payload, sizeof(payload));
+}
+
+void setup() {
+  Serial.begin(USB_DEBUG_BAUD);
+  linkSerial.begin(LINK_BAUD_RATE);
+  pinMode(PIN_RS485_EN, OUTPUT);
+  digitalWrite(PIN_RS485_EN, LOW); // idle = receive
+
+  for (uint8_t i = 0; i < RELAY_COUNT; i++) {
+    pinMode(RELAY_PINS[i], OUTPUT);
+    digitalWrite(RELAY_PINS[i], LOW);
+  }
+  pinMode(PIN_RELAY_FIRE, OUTPUT);
+  digitalWrite(PIN_RELAY_FIRE, LOW);
+  pinMode(PIN_RELAY_CONT, OUTPUT);
+  digitalWrite(PIN_RELAY_CONT, LOW);
+  pinMode(PIN_SENSE, INPUT);
+  pinMode(LED_BUILTIN, OUTPUT);
+  pinMode(PIN_READY_SWITCH, INPUT);
+
+  armedFlag = (digitalRead(PIN_READY_SWITCH) == HIGH);
+  state = armedFlag ? IGN_NOT_TESTED : IGN_ESTOPPED;
 }
 
 void loop() {
-  bool testHeld = localTestButton.update();
-  bool testEdge = testHeld && !testWasHeld;
-  testWasHeld = testHeld;
+  pollReadySwitch();
 
-  if (estopFlag) {
-    setStatusLeds(true, false);
-    return;
+  if (!armedFlag) {
+    state = IGN_ESTOPPED;
+  } else if (state == IGN_ESTOPPED) {
+    // A safety stop invalidates any prior test/bypass; require a fresh one.
+    state = IGN_NOT_TESTED;
+    bypassed = false;
   }
 
-  // Local continuity test: lets a technician confirm fuse/igniter
-  // connections on this box alone, with no detonator box attached.
-  if (testEdge) {
-    uint8_t bitmap[CONTINUITY_BITMAP_BYTES];
-    bool allPass = runLocalContinuityTest(bitmap);
-    setStatusLeds(false, !allPass);
-    reportContinuityResult(bitmap);
+  updateContinuityTest();
+  updateFirePulse();
+
+  if (state == IGN_RUNNING) {
+    unsigned long elapsed = millis() - cueStartMs;
+    if (elapsed >= SHOW_CUES[currentCue].burnMs) {
+      advanceCue();
+    }
   }
 
+  // Bounded to 30ms (comfortably more than one max-length frame takes at
+  // 9600 baud) so a stuck/slow transmission can't meaningfully delay the
+  // next pollReadySwitch() call.
   if (linkSerial.available()) {
     uint8_t cmd, len, payload[LINK_MAX_PAYLOAD];
-    if (linkReceive(linkSerial, LINK_RESPONSE_TIMEOUT_MS, &cmd, payload, &len)) {
-      handleLinkCommand(cmd, payload, len);
+    if (linkReceive(linkSerial, 30, &cmd, payload, &len)) {
+      handleButtonEvent(cmd);
     }
+  }
+
+  if (millis() - lastStatusBroadcastMs >= LINK_STATUS_INTERVAL_MS) {
+    lastStatusBroadcastMs = millis();
+    broadcastStatus();
   }
 }
