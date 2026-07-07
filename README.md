@@ -13,20 +13,24 @@ Firmware for a two-box pyrotechnic firing control system:
 This repository started empty with only a plain-text system description, so
 the following implementation choices were made and are easy to change later:
 
-- **Toolchain:** [PlatformIO](https://platformio.org/), two independent
-  projects (`detonator-box/`, `igniter-box/`) sharing `shared/protocol.h`.
-- **Boards:** `detonator-box` targets an Arduino Uno; `igniter-box` targets a
-  Mega (16 relay pins + 16 sense pins need more I/O than a Uno has). Change
-  `board = ...` in each `platformio.ini` to retarget.
-- **Display:** a 16x2 parallel HD44780 LCD via the Arduino core
-  `LiquidCrystal` library (no extra dependencies to fetch).
-- **Channel count:** 16, set by `IGNITER_CHANNEL_COUNT` in
-  `shared/protocol.h`. Must match on both boards.
-- **Box link:** a simple framed serial protocol over `SoftwareSerial`
-  (`START, CMD, LEN, PAYLOAD, XOR-CHECKSUM`), defined in
-  `shared/protocol.h`.
-- All pin numbers in `include/config.h` are placeholders — update them to
-  match actual wiring.
+- **Toolchain:** plain Arduino IDE sketches — `DetonatorBox/DetonatorBox.ino`
+  and `IgniterBox/IgniterBox.ino`. Each sketch folder is self-contained
+  (`config.h` + a local copy of `protocol.h` alongside the `.ino`), since the
+  Arduino IDE doesn't support shared headers living outside the sketch
+  folder. **The two `protocol.h` copies must be kept identical** — if you
+  change one, copy it over the other.
+- **Boards:** `DetonatorBox` targets an Arduino Uno; `IgniterBox` targets a
+  Mega (16 relay pins + 16 sense pins need more I/O than a Uno has). Pick the
+  matching board in Tools → Board for each sketch.
+- **Display:** a 16x2 parallel HD44780 LCD via the Arduino IDE's built-in
+  `LiquidCrystal` library (already bundled, no library install needed).
+- **Channel count:** 16, set by `IGNITER_CHANNEL_COUNT` in `protocol.h`. Must
+  match in both sketches' copies.
+- **Box link:** a simple framed serial protocol over the built-in
+  `SoftwareSerial` library (`START, CMD, LEN, PAYLOAD, XOR-CHECKSUM`),
+  defined in `protocol.h`.
+- All pin numbers in each sketch's `config.h` are placeholders — update them
+  to match actual wiring.
 
 ## Behavior
 
@@ -54,7 +58,7 @@ the following implementation choices were made and are easy to change later:
   `BYPASS MODE` for the whole show in that case). The e-stop-must-be-HIGH
   rule is never bypassable.
 
-## Protocol (`shared/protocol.h`)
+## Protocol (`protocol.h`, duplicated in both sketch folders)
 
 | Command | Direction | Payload | Meaning |
 |---|---|---|---|
@@ -80,9 +84,17 @@ the following implementation choices were made and are easy to change later:
 - Follow local fire-safety regulations and involve a licensed pyrotechnician
   for any real-world deployment.
 
-## Building
+## Loading into the Arduino IDE
 
-```
-cd detonator-box && pio run
-cd igniter-box && pio run
-```
+1. Open `DetonatorBox/DetonatorBox.ino` in the Arduino IDE. It'll show
+   `config.h` and `protocol.h` as extra tabs alongside the main sketch —
+   that's normal, they compile together automatically.
+2. Tools → Board → select **Arduino Uno** (or whatever board you're using
+   for the controller). Tools → Port → select the connected board's port.
+3. Click Upload.
+4. Open `IgniterBox/IgniterBox.ino` as a separate sketch window, select
+   **Arduino Mega 2560** (or your board) and its port, and upload the same
+   way.
+
+No external libraries need installing — `LiquidCrystal` and
+`SoftwareSerial` both ship with the Arduino IDE.

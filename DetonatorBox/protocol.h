@@ -1,5 +1,8 @@
 #pragma once
 
+// This file is duplicated in both DetonatorBox/ and IgniterBox/ so each
+// sketch is self-contained for the Arduino IDE. Keep both copies identical.
+
 #include <Arduino.h>
 #include <string.h>
 
